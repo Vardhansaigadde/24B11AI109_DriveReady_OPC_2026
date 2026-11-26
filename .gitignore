@@ -1,8 +1,17 @@
-# Secrets - never upload your API keys
+# Secrets - never upload these
 .env
+credentials.json
+*.json.key
+
+# Local data, logs and test output
+**/data/
+**/logs/
+Day-11/eval_data/
+Day-12/demo_data/
 
 # Python
 __pycache__/
 *.pyc
 venv/
 .venv/
+.pytest_cache/
