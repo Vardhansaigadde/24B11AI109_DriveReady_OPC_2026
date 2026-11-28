@@ -1,74 +1,78 @@
-# Day-5: Memory and RAG
+# Day-6: Workflows with LangGraph
 
 ## Task
-1. **RAG:** answer shop questions from the shop's own document instead of the LLM guessing.
-2. **Memory:** remember the conversation (short-term) and the customer (long-term, across restarts).
+Build the kirana assistant as a **LangGraph workflow**: a fixed graph of steps where the
+LLM only understands and writes, and Python does the real work.
 
-## Files
-| File | What it does |
+## Agent vs workflow
+| Day-3/4/5 agent | Day-6 workflow |
 |---|---|
-| `shop_info.md` | The shop's knowledge: timings, delivery area, payment/UPI, udhaar policy, returns, offers, bulk orders |
-| `knowledge.py` | RAG pipeline: load, split, embed, store, search |
-| `task.py` | RAG demo + agent with memory tools |
-| `store.py`, `kirana_tools.py` | Shop data and tools from Day-4 |
+| LLM decides which tools to call, in a loop | **We** decide the steps; the LLM fills in the blanks |
+| Flexible, but can loop or skip steps | Predictable: the same input always takes the same path |
+| Many LLM calls per message | Exactly **2 LLM calls** per message (cheaper, faster) |
+| Hard to test | Each node is a normal function, easy to test |
 
-## Part A – RAG (Retrieval-Augmented Generation)
-An LLM doesn't know *this* shop's delivery area or return policy, and if you ask, it will guess.
-RAG fixes that:
+For a shop, predictable is better: an order should **always** be priced by Python and
+**never** placed without the customer's name, phone and address.
 
+## The graph
+```mermaid
+graph TD
+    START([start]) --> understand
+    understand -->|price_or_stock| lookup
+    understand -->|add_to_cart| add_to_cart
+    understand -->|remove_from_cart| remove_from_cart
+    understand -->|show_bill| show_bill
+    understand -->|confirm_order| confirm_order
+    understand -->|shop_info| shop_info
+    understand -->|udhaar| udhaar
+    understand -->|complaint| complaint
+    understand -->|greeting / other| small_talk
+    lookup --> respond
+    add_to_cart --> respond
+    remove_from_cart --> respond
+    show_bill --> respond
+    confirm_order --> respond
+    shop_info --> respond
+    udhaar --> respond
+    complaint --> respond
+    small_talk --> respond
+    respond --> END([end])
 ```
-shop_info.md -> split into chunks -> embeddings (vectors) -> InMemoryVectorStore
-question -> embed -> find 3 closest chunks -> LLM answers ONLY from those chunks
-```
+`task.py` also generates this automatically with `app.get_graph().draw_mermaid()` and saves it to `graph.md`.
 
-- **Splitting:** by `##` section, then `RecursiveCharacterTextSplitter` (500 chars, 50 overlap).
-  Each chunk keeps its section title so it makes sense alone.
-- **Embeddings:** `sentence-transformers/all-MiniLM-L6-v2` via `HuggingFaceEmbeddings`. It's free and runs
-  on your laptop, with no API key.
-- **Fallback:** if embeddings can't load, a keyword search is used, so the demo never breaks.
-- The agent gets this as a tool, `search_shop_info`, and the prompt says *answer only from what it returns*.
-
-## Part B – Memory
-| Type | How | Lasts |
-|---|---|---|
-| **Short-term** | `InMemorySaver` checkpointer + `thread_id` = phone number | This run. We send only the new message; LangGraph keeps the history |
-| **Long-term** | `remember_customer` / `recall_customer` tools + `data/customer_memory.json` | Forever (across restarts) |
-| **Order history** | `recall_customer` also reads the customer's past orders from the Orders sheet | Forever |
-
-So a returning customer gets: *"Welcome back Priya! Same as last time: 2 kg atta and 3 Heritage milk?"*
+## How it works
+1. **State** (`TypedDict`): messages, intent, items, language, **cart**, customer details, facts.
+   The checkpointer saves the state per `thread_id`, so the **cart survives between messages**.
+2. **understand** (LLM call 1): `with_structured_output(Understanding)` returns the intent, items,
+   language and any name/phone/address. Pydantic `Literal` limits the intent to 10 allowed values.
+3. **Router** (`add_conditional_edges`): picks the next node from the intent.
+4. **Work nodes** (pure Python): look up prices, update the cart, compute the bill, place the order
+   (`create_order` validates with Pydantic), search shop info (RAG from Day-5), check udhaar.
+5. **respond** (LLM call 2): writes a short reply in the customer's language using **only the facts**.
 
 ## How to run
 ```bash
-pip install -r requirements.txt      # includes langchain-huggingface + sentence-transformers
-python Day-5/task.py
+python Day-6/task.py
 ```
-The first run downloads the small embedding model (about 90 MB) once.
 
 ## Sample run
 ```
-10 chunks loaded, using vector search (sentence-transformers/all-MiniLM-L6-v2)
-
-Q: Do you deliver to Sarpavaram?
-   -> [Home delivery] Home delivery: We deliver within 3 km of the shop: Main Road, Gandhi Nagar...
-
-Enter your phone number to log in: 9876543210
-   [tool] recall_customer({})
-Agent: Hello! Welcome to Sri Lakshmi Kirana Store. How can I help you today?
-Customer: Hi I'm Priya from 4-12 Gandhi Nagar. I always buy Heritage milk
-   [tool] remember_customer({'fact': 'name', 'value': 'Priya'})
-   [tool] remember_customer({'fact': 'address', 'value': '4-12 Gandhi Nagar'})
-   [tool] remember_customer({'fact': 'preference', 'value': 'buys Heritage milk'})
-Agent: Nice to meet you, Priya! I've noted your address and that you like Heritage milk.
-Customer: do you deliver on sunday evening?
-   [tool] search_shop_info({'question': 'Sunday timings delivery'})
-Agent: On Sundays we are open only from 7 AM to 1 PM, so evening delivery isn't possible.
-
---- run again with the same phone number ---
-   [tool] recall_customer({})
-Agent: Welcome back, Priya! Would you like your usual Heritage milk today?
+Customer: 2 kg atta and 3 paalu
+   [route] add_to_cart -> add_to_cart | cart: {'atta': 2.0, 'milk': 3.0}
+Agent: Added! atta 2 kg (Rs 110) + milk 3 packets (Rs 90) + delivery Rs 20 = Rs 220. Anything else?
+Customer: add 1 litre oil
+   [route] add_to_cart -> add_to_cart | cart: {'atta': 2.0, 'milk': 3.0, 'sunflower oil': 1.0}
+Agent: Added sunflower oil. New total Rs 350, and delivery is free! Shall I confirm?
+Customer: yes confirm
+   [route] confirm_order -> confirm_order | cart: {...}
+Agent: Sure! Please share your name, phone number and delivery address.
+Customer: Ravi, 9876543210, 12 Main Road
+   [route] confirm_order -> confirm_order | cart: {}
+Agent: Order ORD1002 placed for Rs 350. Thank you, Ravi!
 ```
 
 ## What I learned
-- RAG = **retrieve** the right facts, then let the LLM **write** the answer from them.
-- Chunk size and keeping section titles matter for good retrieval.
-- Short-term memory (checkpointer) and long-term memory (saved profile) solve different problems.
+- LangGraph = **State + Nodes + Edges**. Conditional edges make decisions.
+- Use the LLM for language (understanding and replying) and Python for business logic.
+- A checkpointer gives each customer their own saved state (cart, details).

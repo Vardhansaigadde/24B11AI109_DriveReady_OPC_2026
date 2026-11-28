@@ -1,174 +1,221 @@
 """
-Day-5: Memory and RAG
-Task: (A) RAG - the agent answers shop questions (timings, delivery, returns, offers)
-          from the shop's own document instead of guessing.
-      (B) Memory - short-term (the conversation) and long-term (the customer's
-          name, address, preferences and past orders, saved between runs).
+Day-6: Workflows with LangGraph
+Task: Build the kirana assistant as a LangGraph WORKFLOW (a fixed graph of steps)
+      instead of a free-running agent: understand -> route -> do the work in Python -> reply.
 
-Run:  python Day-5/task.py
+Run:  python Day-6/task.py           -> prints the graph, then chat
 """
 
-import json
 import os
 import sys
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal, Optional, TypedDict
 
 from dotenv import load_dotenv
-from langchain.agents import create_agent
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-from langchain_core.runnables import RunnableConfig
-from langchain_core.tools import tool
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage
 from langchain_groq import ChatGroq
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
+from pydantic import BaseModel, Field
 
 load_dotenv()
 if not os.getenv("GROQ_API_KEY"):
     sys.exit("GROQ_API_KEY not found. Copy .env.example to .env and add your key.")
 
-from kirana_tools import CUSTOMER_TOOLS, _customer, get_store  # noqa: E402
+from kirana_tools import OrderItem, compute_bill, create_order, get_store  # noqa: E402
 from knowledge import ShopKnowledge  # noqa: E402
 
 llm = ChatGroq(model=os.getenv("GROQ_MODEL", "openai/gpt-oss-120b"), temperature=0)
-
-print("Loading shop knowledge...")
 knowledge = ShopKnowledge()
-print(f"{len(knowledge.chunks)} chunks loaded, using {knowledge.mode}")
+
+Intent = Literal["greeting", "price_or_stock", "add_to_cart", "remove_from_cart", "show_bill",
+                 "confirm_order", "shop_info", "udhaar", "complaint", "other"]
 
 
 # ===============================================================
-# RAG TOOL
+# 1. STATE: the data that flows through the graph
+#    (saved per customer by the checkpointer, so the cart survives between messages)
 # ===============================================================
-@tool
-def search_shop_info(question: str) -> str:
-    """Search the shop's information: timings, delivery area and charges, payment, UPI,
-    udhaar policy, returns, offers, bulk orders, quality, contact. Use it for any shop question."""
-    docs = knowledge.search(question, k=3)
-    return "\n\n".join(d.page_content for d in docs)
+class State(TypedDict, total=False):
+    messages: Annotated[list[AnyMessage], add_messages]   # chat history (appended, not replaced)
+    intent: str
+    items: list[dict]
+    language: str
+    cart: dict[str, float]          # item -> quantity
+    customer: dict[str, str]        # name, phone, address
+    facts: str                      # results from the Python step, used to write the reply
+
+
+# Structured output for the "understand" step
+class Understanding(BaseModel):
+    intent: Intent = Field(description="What the customer wants in THIS message")
+    items: list[OrderItem] = Field(default_factory=list, description="Items and quantities mentioned, if any")
+    language: str = Field(description="Customer's language: English, Telugu, Hindi or Mixed")
+    customer_name: Optional[str] = Field(default=None, description="Name, if the customer gave it")
+    phone: Optional[str] = Field(default=None, description="Phone number, if given")
+    address: Optional[str] = Field(default=None, description="Delivery address, if given")
 
 
 # ===============================================================
-# LONG-TERM MEMORY: a JSON file that survives restarts
-# (short-term memory = the checkpointer below)
+# 2. NODES: each node is a Python function that takes the state and returns updates
 # ===============================================================
-MEMORY_FILE = Path(__file__).parent / "data" / "customer_memory.json"
+def understand(state: State) -> dict:
+    """LLM call #1: classify the message and extract items/details (no free text)."""
+    last_bot = next((m.content for m in reversed(state["messages"][:-1]) if isinstance(m, AIMessage)), "")
+    prompt = (
+        "You classify messages for a kirana (grocery) store assistant.\n"
+        f"Current cart: {state.get('cart') or 'empty'}\n"
+        f"Assistant's previous message: {last_bot or '(none)'}\n"
+        f"Customer's new message: {state['messages'][-1].content}\n\n"
+        "Rules: 'yes/ok/confirm/place it' after a bill = confirm_order. "
+        "Wanting items = add_to_cart. Asking a price or availability only = price_or_stock. "
+        "Timings, delivery, payment, returns, offers = shop_info. Credit/baaki balance = udhaar."
+    )
+    u: Understanding = llm.with_structured_output(Understanding).invoke(prompt)
+
+    customer = dict(state.get("customer") or {})
+    for field in ("customer_name", "phone", "address"):
+        if getattr(u, field):
+            customer[field] = getattr(u, field)
+    return {"intent": u.intent, "items": [i.model_dump() for i in u.items],
+            "language": u.language, "customer": customer}
 
 
-def load_memory() -> dict:
-    if MEMORY_FILE.exists():
-        return json.loads(MEMORY_FILE.read_text(encoding="utf-8"))
-    return {}
+def lookup(state: State) -> dict:
+    store, lines = get_store(), []
+    for it in state.get("items", []):
+        row = store.find_item(it["item"])
+        if not row:
+            lines.append(f"{it['item']}: not sold here")
+        else:
+            stock = "OUT OF STOCK" if row["stock"] <= 0 else f"{row['stock']:g} {row['unit']} in stock"
+            lines.append(f"{row['item']}: Rs {row['price']:g}/{row['unit']}, {stock}")
+    return {"facts": "\n".join(lines) or "Ask which item they mean."}
 
 
-def save_memory(memory: dict):
-    MEMORY_FILE.parent.mkdir(parents=True, exist_ok=True)
-    MEMORY_FILE.write_text(json.dumps(memory, indent=2, ensure_ascii=False), encoding="utf-8")
+def add_to_cart(state: State) -> dict:
+    cart = dict(state.get("cart") or {})
+    for it in state.get("items", []):
+        row = get_store().find_item(it["item"])
+        cart[row["item"] if row else it["item"]] = it["quantity"]
+    bill = compute_bill([{"item": k, "quantity": v} for k, v in cart.items()])
+    return {"cart": cart, "facts": f"Cart updated. Current bill:\n{bill.text()}\nAsk if they want anything else or to confirm."}
 
 
-@tool
-def remember_customer(fact: Literal["name", "address", "language", "preference"], value: str,
-                      config: RunnableConfig) -> str:
-    """Save a fact about the customer for future conversations: their name, delivery address,
-    preferred language, or a preference (e.g. 'likes Heritage milk', 'no onions on Tuesdays')."""
-    customer_id, _ = _customer(config)
-    memory = load_memory()
-    profile = memory.setdefault(customer_id, {"preferences": []})
-    if fact == "preference":
-        if value not in profile["preferences"]:
-            profile["preferences"].append(value)
-    else:
-        profile[fact] = value
-    save_memory(memory)
-    return f"Saved {fact}: {value}"
+def remove_from_cart(state: State) -> dict:
+    cart = dict(state.get("cart") or {})
+    for it in state.get("items", []):
+        row = get_store().find_item(it["item"])
+        cart.pop(row["item"] if row else it["item"], None)
+    bill = compute_bill([{"item": k, "quantity": v} for k, v in cart.items()]) if cart else None
+    return {"cart": cart, "facts": f"Removed. Bill now:\n{bill.text()}" if bill else "Cart is now empty."}
 
 
-@tool
-def recall_customer(config: RunnableConfig) -> str:
-    """Get what we know about this customer: saved profile and their last orders.
-    Call this at the START of a conversation, and when they say 'my usual order'."""
-    customer_id, _ = _customer(config)
-    profile = load_memory().get(customer_id)
-    orders = get_store().customer_orders(customer_id)[-3:]
-    if not profile and not orders:
-        return "New customer. Nothing saved yet."
-    lines = [f"Profile: {json.dumps(profile, ensure_ascii=False)}" if profile else "No saved profile."]
-    if orders:
-        lines.append("Last orders:")
-        lines += [f"- {o['date']} {o['order_id']}: {o['items']} (Rs {o['total']:g}, {o['status']})" for o in orders]
-    return "\n".join(lines)
+def show_bill(state: State) -> dict:
+    cart = state.get("cart") or {}
+    if not cart:
+        return {"facts": "Cart is empty. Ask what they would like to order."}
+    return {"facts": compute_bill([{"item": k, "quantity": v} for k, v in cart.items()]).text()}
 
 
-SYSTEM_PROMPT = """You are the WhatsApp assistant of "Sri Lakshmi Kirana Store", Kakinada.
-
-MEMORY
-- At the start of every conversation call recall_customer and greet returning customers by name.
-- When the customer tells you their name, address, language or a preference, save it with remember_customer.
-- For "my usual order" / "same as last time", use their last order from recall_customer.
-
-SHOP QUESTIONS
-- For timings, delivery, payment, udhaar, returns, offers or bulk orders: use search_shop_info
-  and answer ONLY from what it returns. If it doesn't have the answer, say you will ask the owner.
-
-ORDERS
-- Use tools for prices, stock and bills. Never guess a price or do maths yourself.
-- Show the bill and get a "yes" before place_order. Use the saved name/address if available.
-
-Reply in the customer's language (English, Telugu or Hindi). Keep replies short and friendly."""
-
-# SHORT-TERM MEMORY: the checkpointer saves the conversation per thread_id,
-# so we only send the NEW message each turn (no manual history list like Day-3).
-agent = create_agent(
-    llm,
-    tools=[search_shop_info, remember_customer, recall_customer, *CUSTOMER_TOOLS],
-    system_prompt=SYSTEM_PROMPT,
-    checkpointer=InMemorySaver(),
-)
+def confirm_order(state: State) -> dict:
+    cart, c = state.get("cart") or {}, state.get("customer") or {}
+    if not cart:
+        return {"facts": "Cart is empty, nothing to confirm."}
+    missing = [f for f in ("customer_name", "phone", "address") if not c.get(f)]
+    if missing:
+        return {"facts": f"Before placing the order, ask the customer for: {', '.join(missing)}"}
+    order_id, message = create_order(c["phone"], c["customer_name"], c["phone"], c["address"],
+                                     [{"item": k, "quantity": v} for k, v in cart.items()])
+    return {"facts": message, "cart": {} if order_id else cart}
 
 
-def rag_demo():
-    print("\n" + "=" * 60)
-    print("PART A: RAG - which chunks are found for each question")
-    print("=" * 60)
-    for q in ["Do you deliver to Sarpavaram?", "Can I return opened packets?", "What is your UPI ID?"]:
-        docs = knowledge.search(q, k=2)
-        print(f"\nQ: {q}")
-        for d in docs:
-            print(f"   -> [{d.metadata['section']}] {d.page_content[:90]}...")
+def shop_info(state: State) -> dict:
+    docs = knowledge.search(state["messages"][-1].content, k=3)
+    return {"facts": "Answer ONLY from this shop information:\n" + "\n".join(d.page_content for d in docs)}
+
+
+def udhaar(state: State) -> dict:
+    phone = (state.get("customer") or {}).get("phone")
+    if not phone:
+        return {"facts": "Ask for their registered phone number to check udhaar."}
+    row = get_store().udhaar(phone)
+    return {"facts": f"Pending udhaar: Rs {row['balance']:g}" if row else "No pending udhaar (Rs 0)."}
+
+
+def complaint(state: State) -> dict:
+    return {"facts": "Apologise sincerely. Say the owner will call them within 1 hour. "
+                     "Ask for the order ID if they have it."}
+
+
+def small_talk(state: State) -> dict:
+    return {"facts": "Greet or help politely. Mention they can order groceries, ask prices, timings or udhaar."}
+
+
+def respond(state: State) -> dict:
+    """LLM call #2: write a short, friendly reply using ONLY the facts."""
+    reply = llm.invoke([
+        SystemMessage("You are the WhatsApp assistant of Sri Lakshmi Kirana Store, Kakinada. "
+                      f"Reply in {state.get('language', 'English')}, in 1-4 short lines. "
+                      "Use ONLY the facts given. Never invent prices, totals or policies."),
+        HumanMessage(f"Customer said: {state['messages'][-1].content}\n\nFACTS:\n{state.get('facts', '')}"),
+    ])
+    return {"messages": [AIMessage(reply.content)]}
+
+
+# ===============================================================
+# 3. EDGES: connect the nodes. The router picks the next node from the intent.
+# ===============================================================
+ROUTES = {
+    "price_or_stock": "lookup", "add_to_cart": "add_to_cart", "remove_from_cart": "remove_from_cart",
+    "show_bill": "show_bill", "confirm_order": "confirm_order", "shop_info": "shop_info",
+    "udhaar": "udhaar", "complaint": "complaint", "greeting": "small_talk", "other": "small_talk",
+}
+
+
+def route(state: State) -> str:
+    return ROUTES.get(state.get("intent", "other"), "small_talk")
+
+
+def build_graph():
+    g = StateGraph(State)
+    g.add_node("understand", understand)
+    for name, fn in [("lookup", lookup), ("add_to_cart", add_to_cart), ("remove_from_cart", remove_from_cart),
+                     ("show_bill", show_bill), ("confirm_order", confirm_order), ("shop_info", shop_info),
+                     ("udhaar", udhaar), ("complaint", complaint), ("small_talk", small_talk)]:
+        g.add_node(name, fn)
+        g.add_edge(name, "respond")
+    g.add_node("respond", respond)
+
+    g.add_edge(START, "understand")
+    g.add_conditional_edges("understand", route, sorted(set(ROUTES.values())))
+    g.add_edge("respond", END)
+    return g.compile(checkpointer=InMemorySaver())
+
+
+app = build_graph()
 
 
 def chat():
-    print("\n" + "=" * 60)
-    print("PART B: Chat with memory (type 'exit' to quit)")
-    print("=" * 60)
-    phone = input("Enter your phone number to log in (try the same number again later): ").strip() or "9999999999"
-    config = {"configurable": {"thread_id": phone, "customer_id": phone}}
-    print("Try: 'Hi, I'm Priya from Gandhi Nagar', 'do you deliver on Sunday evening?', "
-          "'I like Heritage milk', then exit and run again with the same number.")
-
-    turn = "Hi"            # the agent greets first, using recall_customer
+    config = {"configurable": {"thread_id": "customer-1"}}
+    print("\nChat with the workflow (type 'exit' to quit)")
+    print("Try: '2 kg atta and 3 paalu', 'add 1 litre oil', 'remove milk', 'bill please', "
+          "'yes confirm. Ravi, 9876543210, 12 Main Road', 'are you open on Sunday?'")
     while True:
-        result = agent.invoke({"messages": [HumanMessage(turn)]}, config)
-        # show the tool calls made in this turn (everything after the last human message)
-        msgs = result["messages"]
-        last_human = max(i for i, m in enumerate(msgs) if isinstance(m, HumanMessage))
-        for msg in msgs[last_human + 1:]:
-            if isinstance(msg, AIMessage) and msg.tool_calls:
-                for call in msg.tool_calls:
-                    print(f"   [tool] {call['name']}({call['args']})")
-            elif isinstance(msg, ToolMessage):
-                print(f"   [result] {msg.content[:120].replace(chr(10), ' | ')}")
-        print(f"Agent: {result['messages'][-1].content}")
-
-        turn = input("\nCustomer: ").strip()
-        while not turn:
-            turn = input("Customer: ").strip()
-        if turn.lower() in {"exit", "quit", "bye"}:
+        text = input("\nCustomer: ").strip()
+        if text.lower() in {"exit", "quit", "bye"}:
             break
-
-    print("\nLong-term memory saved to data/customer_memory.json:")
-    print(json.dumps(load_memory().get(phone, {}), indent=2, ensure_ascii=False))
+        if not text:
+            continue
+        result = app.invoke({"messages": [HumanMessage(text)]}, config)
+        print(f"   [route] {result['intent']} -> {route(result)} | cart: {result.get('cart') or {}}")
+        print(f"Agent: {result['messages'][-1].content}")
 
 
 if __name__ == "__main__":
-    rag_demo()
+    mermaid = app.get_graph().draw_mermaid()
+    (Path(__file__).parent / "graph.md").write_text(f"```mermaid\n{mermaid}\n```\n", encoding="utf-8")
+    print("Workflow graph (also saved to Day-6/graph.md, GitHub draws it as a diagram):\n")
+    print(mermaid)
     chat()
