@@ -1,0 +1,16 @@
+item,aliases,price,unit,stock,reorder_level
+atta,"godhuma pindi,gehu ka atta,wheat flour",55,kg,38,10
+rice,"biyyam,chawal,sona masoori",60,kg,100,20
+sugar,"chakkera,cheeni,chini",45,kg,0,10
+toor dal,"kandi pappu,arhar dal,pappu,dal",140,kg,15,5
+milk,"paalu,doodh,dudh",30,packet,25,10
+curd,"perugu,dahi",35,packet,12,5
+sunflower oil,"nune,tel,oil",150,litre,10,5
+eggs,"guddu,anda,egg",7,piece,120,30
+bread,pav,40,packet,8,5
+tea powder,"tea,chai patti,chai",120,packet,6,3
+salt,"uppu,namak",25,packet,30,10
+onions,"ullipaya,pyaz,onion",40,kg,0,15
+tomatoes,"tomato,tamatar",30,kg,0,10
+surf excel,"surf,detergent,washing powder",120,packet,5,3
+maggi,noodles,14,packet,48,12

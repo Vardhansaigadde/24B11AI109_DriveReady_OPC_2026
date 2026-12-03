@@ -1,0 +1,5 @@
+order_id,date,customer_id,customer_name,phone,address,items,total,status
+ORD1001,2026-11-26 23:59,7328530417,Ravi,8782793838,Madhavi Towers,atta=2 kg,130,APPROVED
+ORD1002,2026-11-27 00:20,7328530417,Bshsh,7373737373,hshshs,tomatoes=3 kg,110,APPROVED
+ORD1003,2026-11-27 00:21,7328530417,Bshsh,7373737373,hshshs,onions=1 kg,60,REJECTED
+ORD1004,2026-11-27 00:23,7328530417,Bshsh,7373737373,hshshs,onions=50 kg,2000,PENDING
